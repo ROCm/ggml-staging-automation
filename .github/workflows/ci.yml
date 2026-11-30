@@ -17,6 +17,7 @@ on:
           - tests-and-gguf-qualification
           - tests-only
           - gguf-qualification-only
+          - dogwood-hrx-smoke
       include_workloads:
         description: 'JSON GGUF qualification workload IDs to run, e.g. ["long-context-benchmark"].'
         type: string
@@ -59,6 +60,14 @@ jobs:
       should_run: ${{ steps.selection.outputs.should_run }}
       model_tier: ${{ steps.selection.outputs.model_tier }}
     steps:
+      - name: Require main for Dogwood smoke
+        if: inputs.validation_mode == 'dogwood-hrx-smoke'
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::Dispatch dogwood-hrx-smoke from main."
+            exit 1
+          fi
+
       - name: Checkout automation repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -87,6 +96,7 @@ jobs:
   llama_cpp_release_validation:
     name: Linux / HRX validation
     needs: [select_models, llama_cpp_linux]
+    if: inputs.validation_mode != 'dogwood-hrx-smoke'
     uses: ./.github/workflows/release_validation.yml
     permissions:
       contents: read
@@ -99,3 +109,42 @@ jobs:
       model_ids: ${{ inputs.model_ids || '[]' }}
       include_workloads: ${{ inputs.include_workloads || '["lemonade-benchmark","perplexity"]' }}
       validation_mode: ${{ inputs.validation_mode || 'tests-and-gguf-qualification' }}
+
+  dogwood_hrx_smoke:
+    name: Dogwood / HRX smoke
+    needs: llama_cpp_linux
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.validation_mode == 'dogwood-hrx-smoke'
+    runs-on:
+      group: dogwood-ggml-staging
+      labels: [self-hosted, Linux, X64]
+    timeout-minutes: 15
+    env:
+      DOGWOOD_ATTEMPT_NAME: dogwood-hrx-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout automation repository
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download this run's llama.cpp release package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: llama-cpp-linux-x86_64
+          path: ${{ runner.temp }}/${{ env.DOGWOOD_ATTEMPT_NAME }}
+
+      - name: Run pp128 on HRX0
+        id: smoke
+        run: exec python3 scripts/hrx/ci/run_dogwood_hrx_smoke.py
+
+      - name: Upload Dogwood smoke results
+        if: ${{ always() && (steps.smoke.outcome == 'success' || steps.smoke.outcome == 'failure') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.DOGWOOD_ATTEMPT_NAME }}
+          path: ${{ runner.temp }}/${{ env.DOGWOOD_ATTEMPT_NAME }}/results
+          if-no-files-found: error
+
+      - name: Confirm teardown and remove attempt files
+        if: ${{ always() && steps.checkout.outcome == 'success' }}
+        run: python3 scripts/hrx/ci/run_dogwood_hrx_smoke.py --cleanup
