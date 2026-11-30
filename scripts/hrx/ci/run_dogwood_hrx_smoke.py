@@ -24,9 +24,13 @@ CACHE_ROOT = Path("/srv/loom-models/cache")
 MODEL_NAME = "Qwen3-0.6B-Q4_K_M.gguf"
 MODEL_SHA256 = "ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a"
 KFD_NODES = Path("/sys/class/kfd/kfd/topology/nodes")
+DRM_DEVICES = Path("/dev/dri")
+DRM_SYSFS = Path("/sys/class/drm")
 EXTRACTOR = Path(__file__).resolve().parents[1] / "package/extract_release_package.py"
 # Runtime and Docker policy from hrx-systems-test at c9fdff7.
 IMAGE = "docker.io/library/python@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b"
+CONTAINER_LABEL = "ggml-staging.dogwood-attempt"
+LOOM_CONTAINER_LABEL = "hrx-systems-test.output"
 BENCH_TIMEOUT_SECONDS = 300
 
 
@@ -48,16 +52,27 @@ def verified_model() -> Path:
 
 
 def gpu_options() -> list[str]:
-    render_minors = []
-    for node in KFD_NODES.glob("*/properties"):
-        properties = dict(line.split(maxsplit=1) for line in node.read_text().splitlines())
-        if properties.get("gfx_target_version") == "110501":
-            render_minors.append(int(properties["drm_render_minor"]))
-    if not render_minors:
-        raise RuntimeError("No gfx1151 GPU found in KFD topology")
+    render_nodes = list(DRM_DEVICES.glob("renderD*"))
+    gpu_nodes = [
+        node for node in KFD_NODES.glob("[0-9]*")
+        if int((node / "gpu_id").read_text()) > 0
+    ]
+    if len(render_nodes) != 1 or len(gpu_nodes) != 1:
+        raise RuntimeError("Expected exactly one render node and one KFD GPU on Dogwood")
 
-    # Expose only the selected GPU's render node so it is HRX0 in the container.
-    render = Path(f"/dev/dri/renderD{min(render_minors)}")
+    # Match the KFD GPU to the sole render device before exposing it as HRX0.
+    render = render_nodes[0]
+    uevent = (DRM_SYSFS / render.name / "device/uevent").read_text()
+    properties = dict(
+        line.split(maxsplit=1) for line in (gpu_nodes[0] / "properties").read_text().splitlines()
+    )
+    if (
+        "DRIVER=amdgpu" not in uevent.splitlines()
+        or properties.get("gfx_target_version") != "110501"
+        or render.name != f"renderD{properties.get('drm_render_minor')}"
+    ):
+        raise RuntimeError(f"Expected {render} to match the gfx1151 AMD KFD GPU")
+
     devices = (Path("/dev/kfd"), render)
     options = []
     for device in devices:
@@ -70,19 +85,33 @@ def gpu_options() -> list[str]:
     return options
 
 
+def list_container_names(filter_expression: str) -> list[str]:
+    return subprocess.check_output([
+        "docker", "container", "ls", "--all", "--filter", filter_expression, "--format", "{{.Names}}",
+    ], text=True, timeout=10).splitlines()
+
+
 def confirm_teardown(attempt: Path) -> None:
     if not (attempt / "container-requested").exists():
         return
-    listing = [
-        "docker", "container", "ls", "--all", "--quiet", "--no-trunc",
-        "--filter", f"label=ggml-staging.dogwood-attempt={attempt.name}",
-    ]
-    containers = subprocess.check_output(listing, text=True, timeout=10).split()
-    if containers:
-        # Docker's automatic removal can race a forced removal after a timeout.
-        subprocess.run(["docker", "container", "rm", "--force", *containers], timeout=15)
-        if subprocess.check_output(listing, text=True, timeout=10).strip():
-            raise RuntimeError(f"Dogwood container still exists for {attempt.name}")
+    name_filter = f"name={attempt.name}"
+    if attempt.name not in list_container_names(name_filter):
+        return
+    inspected = subprocess.run([
+        "docker", "container", "inspect", attempt.name, "--format",
+        '{{.Id}} {{index .Config.Labels "' + CONTAINER_LABEL + '"}}',
+    ], capture_output=True, text=True, timeout=10)
+    if inspected.returncode:
+        # The container can exit and be auto-removed between listing and inspection.
+        if attempt.name in list_container_names(name_filter):
+            inspected.check_returncode()
+        return
+    details = inspected.stdout.split()
+    if len(details) != 2 or details[1] != attempt.name:
+        raise RuntimeError(f"Container {attempt.name} lacks the expected staging ownership label")
+    subprocess.run(["docker", "container", "rm", "--force", details[0]], timeout=15)
+    if attempt.name in list_container_names(name_filter):
+        raise RuntimeError(f"Dogwood container still exists for {attempt.name}")
 
 
 def validate_measurement(results: Path) -> None:
@@ -108,11 +137,11 @@ def run_smoke(attempt: Path, results: Path) -> None:
     if observed_runner != RUNNER_NAME or os.getuid() == 0:
         raise RuntimeError(f"Expected the non-root {RUNNER_NAME} runner, got {observed_runner}")
     logging.info("Runner: %s", observed_runner)
-    model = verified_model()
     devices = gpu_options()
+    model = verified_model()
     with (results / "extract.log").open("w", encoding="utf-8") as log:
         subprocess.run([
-            sys.executable, str(EXTRACTOR),
+            sys.executable, "-I", str(EXTRACTOR),
             "--archive", str(attempt / "llama-cpp-linux-x86_64.tar.gz"),
             "--package-root-name", "llama.cpp-install",
             "--output-dir", str(attempt / "package"),
@@ -120,12 +149,13 @@ def run_smoke(attempt: Path, results: Path) -> None:
 
     subprocess.run(["docker", "image", "inspect", IMAGE], check=True, stdout=subprocess.DEVNULL, timeout=10)
     scratch = attempt / "scratch"
+    scratch.mkdir(mode=0o700)
     for child in ("home", "cache", "tmp"):
-        (scratch / child).mkdir(parents=True)
+        (scratch / child).mkdir()
     model_mount = f"/model/{MODEL_NAME}"
     command = [
         "docker", "run", "--rm", "--pull=never", "--name", attempt.name, "--read-only",
-        "--label", f"ggml-staging.dogwood-attempt={attempt.name}",
+        "--label", f"{CONTAINER_LABEL}={attempt.name}",
         "--platform", "linux/amd64", "--network", "none",
         "--user", f"{os.getuid()}:{os.getgid()}", "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges",
@@ -140,14 +170,19 @@ def run_smoke(attempt: Path, results: Path) -> None:
         "-dev", "HRX0", "-ngl", "99", "-p", "128", "-n", "0", "-d", "0",
         "-r", "1", "-o", "json", "-v",
     ]
+    occupied = [
+        *list_container_names(f"label={CONTAINER_LABEL}"),
+        *list_container_names(f"label={LOOM_CONTAINER_LABEL}"),
+    ]
+    if occupied:
+        raise RuntimeError(f"Dogwood still has staging or Loom test containers: {', '.join(occupied)}")
     with (results / "llama-bench.json").open("w") as stdout, (results / "llama-bench.log").open("w") as stderr:
         (attempt / "container-requested").touch()
         try:
             subprocess.run(command, check=True, timeout=BENCH_TIMEOUT_SECONDS, stdout=stdout, stderr=stderr)
-        except BaseException:
+        finally:
             # Killing the Docker CLI on timeout can leave its container running.
             confirm_teardown(attempt)
-            raise
     validate_measurement(results)
 
 

@@ -45,9 +45,10 @@ permissions:
 concurrency:
   # Coverage labels supersede active CI just like a new commit. Other labels
   # get separate groups so their skipped runs cannot cancel active GGUF qualification.
+  # Dogwood dispatches wait for an active smoke and its cleanup to finish.
   group: >-
     ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ inputs.validation_mode || 'tests-and-gguf-qualification' }}-${{ !contains(fromJSON('["ci:single-model","ci:small-models","ci:all-models"]'), github.event.label.name) && github.event.label.name || '' }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ inputs.validation_mode != 'dogwood-hrx-smoke' }}
 
 jobs:
   select_models:
@@ -135,7 +136,7 @@ jobs:
 
       - name: Run pp128 on HRX0
         id: smoke
-        run: exec python3 scripts/hrx/ci/run_dogwood_hrx_smoke.py
+        run: exec python3 -I scripts/hrx/ci/run_dogwood_hrx_smoke.py
 
       - name: Upload Dogwood smoke results
         if: ${{ always() && (steps.smoke.outcome == 'success' || steps.smoke.outcome == 'failure') }}
@@ -147,4 +148,4 @@ jobs:
 
       - name: Confirm teardown and remove attempt files
         if: ${{ always() && steps.checkout.outcome == 'success' }}
-        run: python3 scripts/hrx/ci/run_dogwood_hrx_smoke.py --cleanup
+        run: python3 -I scripts/hrx/ci/run_dogwood_hrx_smoke.py --cleanup
