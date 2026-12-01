@@ -61,6 +61,11 @@ jobs:
       - name: Select Python 3.12
         run: echo "/opt/python/cp312-cp312/bin" >> "$GITHUB_PATH"
 
+      - name: Set up Node.js for the Loom dashboard build
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+
       - name: Install Python dependencies
         run: python3 -m pip install --upgrade -r requirements.txt cmake==3.31.6 ninja
 
